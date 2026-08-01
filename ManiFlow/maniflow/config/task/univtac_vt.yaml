@@ -1,0 +1,54 @@
+name: univtac_vt
+
+task_name: univtac_vt
+
+shape_meta: &shape_meta
+  obs:
+    point_cloud:
+      shape: [2048, 3]
+      type: point_cloud
+    agent_pos:
+      shape: [9]
+      type: low_dim
+  action:
+    shape: [9]
+
+env_runner: null
+
+dataset:
+  _target_: maniflow.dataset.univtac_pointcloud_dataset.UniVTACPointCloudDataset
+  # Same atomic zarr supports both baselines: visual reads data/pointcloud/visual;
+  # VT mixes visual+tactile online in UniVTACPointCloudDataset.
+  zarr_path: data/univtac_atomic.zarr
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  seed: 42
+  val_ratio: 0.02
+  max_train_episodes: null
+  pointcloud_mode: aligned_mixed_ee
+  pointcloud_num_points: 2048
+  mixed_sample_method: linspace
+  visual_pointcloud_key: auto
+  tactile_pose_source: ee_gripper_state
+  tactile_pointcloud_key: auto
+  camera_pose_key: auto
+  ee_pose_key: auto
+  gripper_state_key: auto
+  gripper_joint_indices: [7, 8]
+  tactile_attach_preset: xensews
+  left_tactile_mount:
+    translation: [-0.00626, -0.01006, 0.21]
+    rotation_wxyz: [0.9238795, 0.0, 0.0, 0.3826834]
+    slide_axis: [0.0, 1.0, 0.0]
+    joint_index: 7
+    joint_scale: 1.0
+    joint_offset: 0.0
+  right_tactile_mount:
+    translation: [0.00626, 0.00241, 0.21]
+    rotation_wxyz: [0.9238795, 0.0, 0.0, 0.3826834]
+    slide_axis: [0.0, -1.0, 0.0]
+    joint_index: 8
+    joint_scale: 1.0
+    joint_offset: 0.0
+
