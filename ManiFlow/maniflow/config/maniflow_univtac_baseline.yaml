@@ -1,0 +1,40 @@
+defaults:
+  - maniflow_pointcloud_policy
+  - _self_
+
+# UniVTAC small-data baseline.
+# Visual runs should normally override visual_cond_len/num_points to 1024.
+# VT runs should normally override visual_cond_len/num_points to 2048 and use
+# a smaller batch size.
+exp_name: "univtac_maniflow_baseline"
+
+# The upstream RoboTwin workspace expects this key, while the base policy
+# config and command-line overrides use `task`.
+robotwin_task: ${task}
+
+policy:
+  use_pc_color: false
+  visual_cond_len: 1024
+  pointcloud_encoder_cfg:
+    in_channels: 3
+    num_points: ${policy.visual_cond_len}
+
+training:
+  num_epochs: 800
+  checkpoint_every: 100
+  sample_every: 20
+  val_every: 50
+
+checkpoint:
+  save_ckpt: true
+  topk:
+    k: 12
+
+logging:
+  mode: offline
+
+dataloader:
+  batch_size: 64
+
+val_dataloader:
+  batch_size: 64

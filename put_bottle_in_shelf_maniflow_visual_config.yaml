@@ -1,0 +1,155 @@
+task:
+  name: univtac_visual
+  task_name: univtac_visual
+  shape_meta:
+    obs:
+      point_cloud:
+        shape:
+        - 1024
+        - 3
+        type: point_cloud
+      agent_pos:
+        shape:
+        - 9
+        type: low_dim
+    action:
+      shape:
+      - 9
+  env_runner: null
+  dataset:
+    _target_: maniflow.dataset.univtac_pointcloud_dataset.UniVTACPointCloudDataset
+    zarr_path: /root/autodl-tmp/zarr/put_bottle_in_shelf/maniflow.zarr
+    horizon: ${horizon}
+    pad_before: ${eval:'${n_obs_steps}-1'}
+    pad_after: ${eval:'${n_action_steps}-1'}
+    seed: 42
+    val_ratio: 0.02
+    max_train_episodes: null
+    pointcloud_mode: visual
+    pointcloud_num_points: 1024
+    mixed_sample_method: linspace
+    visual_pointcloud_key: auto
+name: train_maniflow_pointcloud_policy
+task_name: ${task.name}
+shape_meta: ${task.shape_meta}
+exp_name: put_bottle_in_shelf_consistency015_lr3e-5_full
+horizon: 64
+n_obs_steps: 2
+n_action_steps: 32
+n_latency_steps: 0
+dataset_obs_steps: ${n_obs_steps}
+keypoint_visible_rate: 1.0
+obs_as_global_cond: true
+policy:
+  _target_: maniflow.policy.maniflow_pointcloud_policy.ManiFlowTransformerPointcloudPolicy
+  model_name: DiTX
+  n_layer: 8
+  n_head: 8
+  n_emb: 768
+  visual_cond_len: 1024
+  max_lang_cond_len: 1024
+  qkv_bias: false
+  qk_norm: false
+  language_conditioned: false
+  pre_norm_modality: false
+  flow_batch_ratio: 0.85
+  consistency_batch_ratio: 0.15
+  sample_t_mode_flow: beta
+  sample_t_mode_consistency: discrete
+  sample_dt_mode_consistency: uniform
+  sample_target_t_mode: relative
+  denoise_timesteps: 10
+  diffusion_timestep_embed_dim: 128
+  diffusion_target_t_embed_dim: 128
+  use_point_crop: true
+  crop_shape:
+  - 80
+  - 80
+  encoder_type: DP3Encoder
+  encoder_output_dim: 128
+  horizon: ${horizon}
+  n_action_steps: ${n_action_steps}
+  n_obs_steps: ${n_obs_steps}
+  num_inference_steps: 10
+  obs_as_global_cond: true
+  shape_meta: ${shape_meta}
+  use_pc_color: false
+  pointnet_type: pointnet
+  downsample_points: true
+  pointcloud_encoder_cfg:
+    in_channels: 3
+    out_channels: ${policy.encoder_output_dim}
+    use_layernorm: true
+    final_norm: layernorm
+    normal_channel: false
+    num_points: 1024
+    pointwise: true
+ema:
+  _target_: maniflow.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+dataloader:
+  batch_size: 64
+  num_workers: 8
+  shuffle: true
+  pin_memory: true
+  persistent_workers: true
+  drop_last: true
+val_dataloader:
+  batch_size: 64
+  num_workers: 8
+  shuffle: false
+  pin_memory: true
+  persistent_workers: false
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 3.0e-05
+  betas:
+  - 0.9
+  - 0.95
+  eps: 1.0e-08
+  weight_decay: 0.001
+training:
+  device: cuda:0
+  env_device: cuda:0
+  seed: 42
+  debug: false
+  resume: true
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 301
+  gradient_accumulate_every: 1
+  use_ema: true
+  rollout_every: 500
+  checkpoint_every: 25
+  val_every: 5
+  sample_every: 20
+  max_train_steps: null
+  max_val_steps: null
+  tqdm_interval_sec: 1.0
+  max_grad_norm: 0.5
+logging:
+  group: ${exp_name}
+  id: null
+  mode: offline
+  name: ${training.seed}
+  project: ManiFlow
+  resume: true
+  tags:
+  - ${logging.project}
+checkpoint:
+  save_ckpt: true
+  topk:
+    monitor_key: val_loss
+    mode: min
+    k: 6
+    format_str: epoch={epoch:04d}-val_loss={val_loss:.6f}.ckpt
+  save_last_ckpt: true
+  save_last_snapshot: false
+multi_run:
+  run_dir: /root/autodl-fs/maniflow_runs/put_bottle_in_shelf_consistency015_lr3e-5_full_20260806_084709
+  wandb_name_base: ${now:%Y.%m.%d-%H.%M.%S}_${name}_${task_name}
+robotwin_task: ${task}

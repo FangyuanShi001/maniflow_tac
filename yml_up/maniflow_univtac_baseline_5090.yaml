@@ -1,0 +1,38 @@
+defaults:
+  - maniflow_pointcloud_policy
+  - _self_
+
+# UniVTAC small-data baseline for RTX 5090.
+# Visual and VT runs use batch size 64 on RTX 5090.
+exp_name: "univtac_maniflow_baseline"
+
+# The upstream RoboTwin workspace expects this key, while the base policy
+# config and command-line overrides use `task`.
+robotwin_task: ${task}
+
+policy:
+  use_pc_color: false
+  visual_cond_len: 1024
+  pointcloud_encoder_cfg:
+    in_channels: 3
+    num_points: ${policy.visual_cond_len}
+
+training:
+  num_epochs: 800
+  checkpoint_every: 100
+  sample_every: 20
+  val_every: 50
+
+checkpoint:
+  save_ckpt: true
+  topk:
+    k: 12
+
+logging:
+  mode: offline
+
+dataloader:
+  batch_size: 64
+
+val_dataloader:
+  batch_size: 64

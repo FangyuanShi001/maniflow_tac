@@ -30,13 +30,13 @@ dataset:
   pointcloud_num_points: 2048
   mixed_sample_method: linspace
   visual_pointcloud_key: auto
-  tactile_pose_source: ee_gripper_state
+  tactile_pose_source: explicit_pose
   tactile_pointcloud_key: auto
   camera_pose_key: auto
   ee_pose_key: auto
   gripper_state_key: auto
   gripper_joint_indices: [7, 8]
-  tactile_attach_preset: xensews
+  tactile_attach_preset: hdf5_attach_to_init
   left_tactile_mount:
     translation: [-0.00626, -0.01006, 0.21]
     rotation_wxyz: [0.9238795, 0.0, 0.0, 0.3826834]

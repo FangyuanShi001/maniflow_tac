@@ -54,8 +54,18 @@ from maniflow.model.common.lr_scheduler import get_scheduler
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
+
+def _get_task_cfg(cfg):
+    """Support both upstream `robotwin_task` and generic `task` configs."""
+    for key in ("robotwin_task", "task"):
+        task_cfg = OmegaConf.select(cfg, key, default=None)
+        if task_cfg is not None:
+            return task_cfg
+    raise KeyError("Expected either 'robotwin_task' or 'task' in the Hydra config")
+
+
 class TrainManiFlowRoboTwinWorkspace:
-    include_keys = ['global_step', 'epoch']
+    include_keys = ['global_step', 'epoch', 'checkpoint_format_version']
     exclude_keys = tuple()
 
     def __init__(self, cfg: OmegaConf, output_dir=None):
@@ -88,9 +98,13 @@ class TrainManiFlowRoboTwinWorkspace:
         # configure training state
         self.global_step = 0
         self.epoch = 0
+        # Version 2 checkpoints store `epoch` as the number of fully
+        # completed epochs, so resume starts from the next unfinished epoch.
+        self.checkpoint_format_version = 2
 
     def run(self):
         cfg = copy.deepcopy(self.cfg)
+        task_cfg = _get_task_cfg(cfg)
 
         WANDB = True
         
@@ -117,11 +131,29 @@ class TrainManiFlowRoboTwinWorkspace:
             lastest_ckpt_path = self.get_checkpoint_path()
             if lastest_ckpt_path.is_file():
                 print(f"Resuming from checkpoint {lastest_ckpt_path}")
-                self.load_checkpoint(path=lastest_ckpt_path)
+                self.load_checkpoint(
+                    path=lastest_ckpt_path,
+                    exclude_keys=('_output_dir',),
+                )
+
+        if self.epoch >= cfg.training.num_epochs:
+            cprint(
+                f"Training already complete: {self.epoch}/"
+                f"{cfg.training.num_epochs} epochs.",
+                'green',
+            )
+            return
+
+        if cfg.training.val_every <= 0:
+            raise ValueError("training.val_every must be greater than zero")
+        if cfg.training.checkpoint_every <= 0:
+            raise ValueError("training.checkpoint_every must be greater than zero")
+        if cfg.training.sample_every <= 0:
+            raise ValueError("training.sample_every must be greater than zero")
 
         # configure dataset
         dataset: BaseDataset
-        dataset = hydra.utils.instantiate(cfg.robotwin_task.dataset)
+        dataset = hydra.utils.instantiate(task_cfg.dataset)
 
         assert isinstance(dataset, BaseDataset), print(f"dataset must be BaseDataset, got {type(dataset)}")
         train_dataloader = DataLoader(dataset, **cfg.dataloader)
@@ -171,7 +203,7 @@ class TrainManiFlowRoboTwinWorkspace:
 
         env_runner = None
         
-        cfg.logging.name = str(cfg.robotwin_task.name)
+        cfg.logging.name = str(task_cfg.name)
         cprint("-----------------------------", "yellow")
         cprint(f"[WandB] group: {cfg.logging.group}", "yellow")
         cprint(f"[WandB] name: {cfg.logging.name}", "yellow")
@@ -207,11 +239,16 @@ class TrainManiFlowRoboTwinWorkspace:
         
         # training loop
         log_path = os.path.join(self.output_dir, 'logs.json.txt')
-        for local_epoch_idx in range(cfg.training.num_epochs):
+        for epoch_idx in range(self.epoch, cfg.training.num_epochs):
+            self.epoch = epoch_idx
+            completed_epoch = epoch_idx + 1
+            is_last_epoch = completed_epoch == cfg.training.num_epochs
             step_log = dict()
             # ========= train for this epoch ==========
             train_losses = list()
-            with tqdm.tqdm(train_dataloader, desc=f"Training epoch {self.epoch}", 
+            with tqdm.tqdm(
+                    train_dataloader,
+                    desc=f"Training epoch {completed_epoch}/{cfg.training.num_epochs}",
                     leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                 for batch_idx, batch in enumerate(tepoch):
                     t1 = time.time()
@@ -249,7 +286,7 @@ class TrainManiFlowRoboTwinWorkspace:
                     step_log = {
                         'train_loss': raw_loss_cpu,
                         'global_step': self.global_step,
-                        'epoch': self.epoch,
+                        'epoch': completed_epoch,
                         'lr': lr_scheduler.get_last_lr()[0]
                     }
                     t1_5 = time.time()
@@ -263,15 +300,21 @@ class TrainManiFlowRoboTwinWorkspace:
                         print(f" update ema time: {t1_4-t1_3:.3f}")
                         print(f" logging time: {t1_5-t1_4:.3f}")
 
-                    is_last_batch = (batch_idx == (len(train_dataloader)-1))
+                    reached_step_limit = (
+                        cfg.training.max_train_steps is not None
+                        and batch_idx >= (cfg.training.max_train_steps - 1)
+                    )
+                    is_last_batch = (
+                        batch_idx == (len(train_dataloader) - 1)
+                        or reached_step_limit
+                    )
                     if not is_last_batch:
                         # log of last step is combined with validation and rollout
                         if WANDB:
                             wandb_run.log(step_log, step=self.global_step)
                         self.global_step += 1
 
-                    if (cfg.training.max_train_steps is not None) \
-                        and batch_idx >= (cfg.training.max_train_steps-1):
+                    if reached_step_limit:
                         break
 
             # at the end of each epoch
@@ -290,8 +333,8 @@ class TrainManiFlowRoboTwinWorkspace:
                 min_epoch_rollout = 0
             else:
                 min_epoch_rollout = 300
-            if (self.epoch % cfg.training.rollout_every) == 0 and RUN_ROLLOUT and env_runner is not None and self.epoch >= min_epoch_rollout: # and self.epoch > 1, and self.epoch >= 100
-                cprint(f"Running rollout for epoch {self.epoch}", 'cyan')
+            if (completed_epoch % cfg.training.rollout_every) == 0 and RUN_ROLLOUT and env_runner is not None and completed_epoch >= min_epoch_rollout: # and self.epoch > 1, and self.epoch >= 100
+                cprint(f"Running rollout for epoch {completed_epoch}", 'cyan')
                 t3 = time.time()
                 # runner_log = env_runner.run(policy, dataset=dataset)
                 runner_log = env_runner.run(policy)
@@ -299,7 +342,7 @@ class TrainManiFlowRoboTwinWorkspace:
                 # print(f"rollout time: {t4-t3:.3f}")
                 # log all
                 step_log.update(runner_log)
-            elif self.epoch == 0:
+            elif completed_epoch == 1:
                 runner_log = dict()
                 runner_log['test_mean_score'] = 0
                 runner_log['mean_success_rates'] = 0
@@ -309,10 +352,14 @@ class TrainManiFlowRoboTwinWorkspace:
                 step_log.update(runner_log)
 
             # run validation
-            if (self.epoch % cfg.training.val_every) == 0 and RUN_VALIDATION:
+            should_validate = (
+                completed_epoch % cfg.training.val_every == 0
+                or is_last_epoch
+            )
+            if should_validate and RUN_VALIDATION:
                 with torch.no_grad():
                     val_losses = list()
-                    with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {self.epoch}", 
+                    with tqdm.tqdm(val_dataloader, desc=f"Validation epoch {completed_epoch}",
                             leave=False, mininterval=cfg.training.tqdm_interval_sec) as tepoch:
                         for batch_idx, batch in enumerate(tepoch):
                             batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
@@ -320,7 +367,7 @@ class TrainManiFlowRoboTwinWorkspace:
                             # Forward pass
                             loss, loss_dict = self.model.compute_loss(batch, self.ema_model)
                             val_losses.append(loss)
-                            print(f'epoch {self.epoch}, eval loss: ', float(loss.cpu()))
+                            print(f'epoch {completed_epoch}, eval loss: ', float(loss.cpu()))
                             if (cfg.training.max_val_steps is not None) \
                                 and batch_idx >= (cfg.training.max_val_steps-1):
                                 break
@@ -330,7 +377,7 @@ class TrainManiFlowRoboTwinWorkspace:
                         step_log['val_loss'] = val_loss
             
             # run diffusion sampling on a training batch
-            if (self.epoch % cfg.training.sample_every) == 0:
+            if (completed_epoch % cfg.training.sample_every) == 0 or is_last_epoch:
                 with torch.no_grad():
                     # sample trajectory from training set, and evaluate difference
                     batch = dict_apply(train_sampling_batch, lambda x: x.to(device, non_blocking=True))
@@ -351,40 +398,6 @@ class TrainManiFlowRoboTwinWorkspace:
             if env_runner is None or step_log.get('test_mean_score', None) is None:
                 step_log['test_mean_score'] = - train_loss
 
-            # checkpoint
-            if (self.epoch % cfg.training.checkpoint_every) == 0 and cfg.checkpoint.save_ckpt:
-
-                if cfg.checkpoint.save_last_ckpt:
-                    self.save_checkpoint()
-                if cfg.checkpoint.save_last_snapshot:
-                    self.save_snapshot()
-
-                # sanitize metric names
-                metric_dict = dict()
-                for key, value in step_log.items():
-                    new_key = key.replace('/', '_')
-                    metric_dict[new_key] = value
-                
-                # if not cfg.policy.use_pc_color:
-                #     if not os.path.exists(f'checkpoints/{self.cfg.robotwin_task.name}'):
-                #         os.makedirs(f'checkpoints/{self.cfg.robotwin_task.name}')
-                #     save_path = f'checkpoints/{self.cfg.robotwin_task.name}/{self.epoch + 1}.ckpt'
-                # else:
-                #     if not os.path.exists(f'checkpoints/{self.cfg.robotwin_task.name}_w_rgb'):
-                #         os.makedirs(f'checkpoints/{self.cfg.robotwin_task.name}_w_rgb')
-                #     save_path = f'checkpoints/{self.cfg.robotwin_task.name}_w_rgb/{self.epoch + 1}.ckpt'
-
-                # self.save_checkpoint(save_path)
-                try:
-                    topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
-                except Exception as e:
-                    print(f"Error in getting topk ckpt path: {e}")
-                    topk_ckpt_path = None
-
-                if topk_ckpt_path is not None:
-                    self.save_checkpoint(path=topk_ckpt_path)
-                
-
             # ========= eval end for this epoch ==========
             policy.train()
 
@@ -393,12 +406,39 @@ class TrainManiFlowRoboTwinWorkspace:
             if WANDB:
                 wandb_run.log(step_log, step=self.global_step)
             self.global_step += 1
-            self.epoch += 1
+            self.epoch = completed_epoch
+
+            # Save after advancing counters. A resumed run therefore starts at
+            # the next unfinished epoch and stops at the configured total.
+            should_checkpoint = (
+                completed_epoch % cfg.training.checkpoint_every == 0
+                or is_last_epoch
+            )
+            if should_checkpoint and cfg.checkpoint.save_ckpt:
+                if cfg.checkpoint.save_last_ckpt:
+                    self.save_checkpoint()
+                if cfg.checkpoint.save_last_snapshot:
+                    self.save_snapshot()
+
+                metric_dict = {
+                    key.replace('/', '_'): value
+                    for key, value in step_log.items()
+                }
+                try:
+                    topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
+                except Exception as e:
+                    print(f"Error in getting topk ckpt path: {e}")
+                    topk_ckpt_path = None
+
+                if topk_ckpt_path is not None:
+                    self.save_checkpoint(path=topk_ckpt_path)
+
             del step_log
     
     def eval(self, mode='best'):
         # load the latest checkpoint
         cfg = copy.deepcopy(self.cfg)
+        task_cfg = _get_task_cfg(cfg)
         
         lastest_ckpt_path = self.get_checkpoint_path(tag=mode, monitor_key=cfg.checkpoint.topk.monitor_key)
         if lastest_ckpt_path.is_file():
@@ -409,8 +449,13 @@ class TrainManiFlowRoboTwinWorkspace:
         
         # configure env
         env_runner: BaseRunner
+        if task_cfg.env_runner is None:
+            raise RuntimeError(
+                f"Task '{task_cfg.name}' has no env_runner; offline UniVTAC "
+                "datasets support validation loss but not simulator rollout."
+            )
         env_runner = hydra.utils.instantiate(
-            cfg.robotwin_task.env_runner,
+            task_cfg.env_runner,
             output_dir=self.output_dir)
         assert isinstance(env_runner, BaseRunner)
         policy = self.model
@@ -422,7 +467,7 @@ class TrainManiFlowRoboTwinWorkspace:
         # inference_steps = cfg.policy.num_inference_steps
         all_rollout_steps = [10] # [10, 1, 4, 2, 8]
         for inference_steps in all_rollout_steps:
-            eval_episodes = cfg.robotwin_task.env_runner.eval_episodes
+            eval_episodes = task_cfg.env_runner.eval_episodes
             cprint(f"Running evaluation for {inference_steps} inference steps", 'magenta')
 
             horizon = policy.horizon
@@ -486,17 +531,23 @@ class TrainManiFlowRoboTwinWorkspace:
     def get_policy_and_runner(self, cfg, checkpoint_num=3000):
         # load the latest checkpoint
         
-        cfg = copy.deepcopy(self.cfg)
+        cfg = copy.deepcopy(cfg)
+        task_cfg = _get_task_cfg(cfg)
+        if task_cfg.env_runner is None:
+            raise RuntimeError(
+                f"Task '{task_cfg.name}' has no env_runner; a simulator runner "
+                "is required for get_policy_and_runner()."
+            )
         env_runner: BaseRunner
         env_runner = hydra.utils.instantiate(
-            cfg.robotwin_task.env_runner,
+            task_cfg.env_runner,
             output_dir=self.output_dir)
         assert isinstance(env_runner, BaseRunner)
         
         if not cfg.policy.use_pc_color:
-            ckpt_file = pathlib.Path(f'./checkpoints/{self.cfg.robotwin_task.name}/{checkpoint_num}.ckpt')
+            ckpt_file = pathlib.Path(f'./checkpoints/{task_cfg.name}/{checkpoint_num}.ckpt')
         else:
-            ckpt_file = pathlib.Path(f'./checkpoints/{self.cfg.robotwin_task.name}_w_rgb/{checkpoint_num}.ckpt')
+            ckpt_file = pathlib.Path(f'./checkpoints/{task_cfg.name}_w_rgb/{checkpoint_num}.ckpt')
 
         print('ckpt file exist:', ckpt_file.is_file())
         
@@ -551,12 +602,24 @@ class TrainManiFlowRoboTwinWorkspace:
                         payload['state_dicts'][key] = value.state_dict()
             elif key in include_keys:
                 payload['pickles'][key] = dill.dumps(value)
+        temp_path = path.with_name(f'.{path.name}.tmp')
+
+        def write_checkpoint(
+                payload_to_save=payload,
+                temp_path_to_write=temp_path,
+                final_path=path):
+            torch.save(
+                payload_to_save,
+                temp_path_to_write.open('wb'),
+                pickle_module=dill,
+            )
+            os.replace(temp_path_to_write, final_path)
+
         if use_thread:
-            self._saving_thread = threading.Thread(
-                target=lambda : torch.save(payload, path.open('wb'), pickle_module=dill))
+            self._saving_thread = threading.Thread(target=write_checkpoint)
             self._saving_thread.start()
         else:
-            torch.save(payload, path.open('wb'), pickle_module=dill)
+            write_checkpoint()
         
         del payload
         torch.cuda.empty_cache()
@@ -602,6 +665,9 @@ class TrainManiFlowRoboTwinWorkspace:
             
 
     def load_payload(self, payload, exclude_keys=None, include_keys=None, **kwargs):
+        is_legacy_checkpoint = (
+            'checkpoint_format_version' not in payload.get('pickles', {})
+        )
         if exclude_keys is None:
             exclude_keys = tuple()
         if include_keys is None:
@@ -611,8 +677,20 @@ class TrainManiFlowRoboTwinWorkspace:
             if key not in exclude_keys:
                 self.__dict__[key].load_state_dict(value, **kwargs)
         for key in include_keys:
-            if key in payload['pickles']:
+            if key in payload['pickles'] and key not in exclude_keys:
                 self.__dict__[key] = dill.loads(payload['pickles'][key])
+
+        if is_legacy_checkpoint:
+            # Version 1 checkpoints were saved before the end-of-epoch
+            # counters were advanced. Convert once in memory so every loading
+            # path, including create_from_checkpoint(), gets resume-safe state.
+            self.epoch += 1
+            self.global_step += 1
+            cprint(
+                "Migrated legacy checkpoint counters to resume from "
+                f"completed epoch {self.epoch}.",
+                'yellow',
+            )
     
     def load_checkpoint(self, path=None, tag='latest',
             exclude_keys=None, 

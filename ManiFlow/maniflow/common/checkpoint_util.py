@@ -1,5 +1,7 @@
 from typing import Optional, Dict
+import math
 import os
+import re
 
 class TopKCheckpointManager:
     def __init__(self,
@@ -18,12 +20,38 @@ class TopKCheckpointManager:
         self.k = k
         self.format_str = format_str
         self.path_value_map = dict()
+        self._restore_existing_checkpoints()
+
+    def _restore_existing_checkpoints(self):
+        if self.k == 0 or not os.path.isdir(self.save_dir):
+            return
+
+        number = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+        pattern = re.compile(
+            rf"(?:^|[-_]){re.escape(self.monitor_key)}=({number})"
+        )
+        existing = []
+        for filename in os.listdir(self.save_dir):
+            if not filename.endswith('.ckpt') or filename == 'latest.ckpt':
+                continue
+            match = pattern.search(filename)
+            if match is None:
+                continue
+            value = float(match.group(1))
+            if not math.isfinite(value):
+                continue
+            existing.append((os.path.join(self.save_dir, filename), value))
+
+        existing.sort(key=lambda item: item[1], reverse=self.mode == 'max')
+        self.path_value_map.update(existing[:self.k])
     
     def get_ckpt_path(self, data: Dict[str, float]) -> Optional[str]:
         if self.k == 0:
             return None
 
-        value = data[self.monitor_key]
+        value = float(data[self.monitor_key])
+        if not math.isfinite(value):
+            return None
         ckpt_path = os.path.join(
             self.save_dir, self.format_str.format(**data))
         

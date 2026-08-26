@@ -36,6 +36,7 @@ XENSEWS_ATTACH_FROM_LOCAL = {
 
 
 ONLINE_MIX_MODES = {"aligned_mixed_ee", "aligned_vt_ee", "vt", "mixed"}
+DATA_ATTACH_PRESETS = {"data", "hdf5", "hdf5_attach_to_init", "from_data", "attach_to_init"}
 
 
 def _cfg_get(cfg, key, default=None):
@@ -172,6 +173,8 @@ class UniVTACPointCloudDataset(BaseDataset):
         tactile_pose_source="ee_gripper_state",
         left_tactile_pose_key="auto",
         right_tactile_pose_key="auto",
+        left_tactile_attach_to_init_key="auto",
+        right_tactile_attach_to_init_key="auto",
         gripper_state_key="auto",
         gripper_joint_indices=(7, 8),
         tactile_attach_preset="xensews",
@@ -190,7 +193,9 @@ class UniVTACPointCloudDataset(BaseDataset):
         self.mixed_sample_method = mixed_sample_method
         self.tactile_pose_source = str(tactile_pose_source).lower()
         self.gripper_joint_indices = tuple(int(i) for i in _as_list(gripper_joint_indices, [7, 8]))
-        self.attach_from_local = self._load_tactile_attach(tactile_attach_preset)
+        self.tactile_attach_preset = str(tactile_attach_preset).lower()
+        self.uses_data_attach_to_init = self.tactile_attach_preset in DATA_ATTACH_PRESETS
+        self.attach_from_local = self._load_tactile_attach(self.tactile_attach_preset)
         self.left_tactile_mount = left_tactile_mount
         self.right_tactile_mount = right_tactile_mount
         self.online_mixing = False
@@ -205,6 +210,8 @@ class UniVTACPointCloudDataset(BaseDataset):
                     ee_pose_key=ee_pose_key,
                     left_tactile_pose_key=left_tactile_pose_key,
                     right_tactile_pose_key=right_tactile_pose_key,
+                    left_tactile_attach_to_init_key=left_tactile_attach_to_init_key,
+                    right_tactile_attach_to_init_key=right_tactile_attach_to_init_key,
                     gripper_state_key=gripper_state_key,
                 ))
                 self.online_mixing = True
@@ -299,6 +306,8 @@ class UniVTACPointCloudDataset(BaseDataset):
         ee_pose_key,
         left_tactile_pose_key,
         right_tactile_pose_key,
+        left_tactile_attach_to_init_key,
+        right_tactile_attach_to_init_key,
         gripper_state_key,
     ):
         self.visual_key = self._resolve_data_key(
@@ -334,6 +343,18 @@ class UniVTACPointCloudDataset(BaseDataset):
                 "Right tactile pose",
             )
             keys.extend([self.left_tactile_pose_key, self.right_tactile_pose_key])
+            if self.uses_data_attach_to_init:
+                self.left_tactile_attach_to_init_key = self._resolve_data_key(
+                    left_tactile_attach_to_init_key,
+                    ["left_tactile_attach_to_init", "tactile/left_tactile/attach_to_init"],
+                    "Left tactile attach_to_init",
+                )
+                self.right_tactile_attach_to_init_key = self._resolve_data_key(
+                    right_tactile_attach_to_init_key,
+                    ["right_tactile_attach_to_init", "tactile/right_tactile/attach_to_init"],
+                    "Right tactile attach_to_init",
+                )
+                keys.extend([self.left_tactile_attach_to_init_key, self.right_tactile_attach_to_init_key])
         elif self.tactile_pose_source == "ee_gripper_state":
             self.gripper_state_key = self.state_key if gripper_state_key == "auto" else self._resolve_data_key(
                 gripper_state_key,
@@ -351,6 +372,8 @@ class UniVTACPointCloudDataset(BaseDataset):
     @staticmethod
     def _load_tactile_attach(preset):
         preset = str(preset).lower()
+        if preset in DATA_ATTACH_PRESETS:
+            return None
         if preset == "identity":
             eye = np.eye(4, dtype=np.float32)
             return {"left_tactile": eye, "right_tactile": eye}
@@ -383,7 +406,18 @@ class UniVTACPointCloudDataset(BaseDataset):
         mat[:3, 3] += axis * (float(state[index]) * scale + offset)
         return mat
 
-    def _build_aligned_mixed_frame(self, visual, tactile, camera_pose, ee_pose, gripper_state, left_pose=None, right_pose=None):
+    def _build_aligned_mixed_frame(
+        self,
+        visual,
+        tactile,
+        camera_pose,
+        ee_pose,
+        gripper_state,
+        left_pose=None,
+        right_pose=None,
+        left_attach_to_init=None,
+        right_attach_to_init=None,
+    ):
         world_from_camera = _pose_to_matrix(camera_pose)
         world_from_ee = _pose_to_matrix(ee_pose)
         ee_from_world = np.linalg.inv(world_from_ee).astype(np.float32)
@@ -398,10 +432,10 @@ class UniVTACPointCloudDataset(BaseDataset):
 
         tactile_parts = []
         specs = [
-            (0, "left_tactile", left_pose),
-            (1, "right_tactile", right_pose),
+            (0, "left_tactile", left_pose, left_attach_to_init),
+            (1, "right_tactile", right_pose, right_attach_to_init),
         ]
-        for finger_id, name, explicit_pose in specs:
+        for finger_id, name, explicit_pose, attach_to_init in specs:
             mask = finger_ids == finger_id
             if not np.any(mask):
                 continue
@@ -410,7 +444,13 @@ class UniVTACPointCloudDataset(BaseDataset):
             else:
                 ee_from_attach = self._ee_from_tactile_attach(gripper_state, name)
                 world_from_attach = world_from_ee @ ee_from_attach
-            world_from_local = world_from_attach @ self.attach_from_local[name]
+            if self.uses_data_attach_to_init:
+                if attach_to_init is None:
+                    raise KeyError(f"Missing attach_to_init for {name}; export it or use a fixed tactile_attach_preset.")
+                attach_from_local = np.linalg.inv(np.asarray(attach_to_init, dtype=np.float32).reshape(4, 4)).astype(np.float32)
+            else:
+                attach_from_local = self.attach_from_local[name]
+            world_from_local = world_from_attach @ attach_from_local
             ee_from_local = ee_from_world @ world_from_local
             tactile_parts.append(_transform_xyz(tactile[mask], ee_from_local))
 
@@ -428,6 +468,16 @@ class UniVTACPointCloudDataset(BaseDataset):
         gripper_state = sample[self.gripper_state_key] if self.tactile_pose_source == "ee_gripper_state" else sample[self.state_key]
         left_pose = sample[self.left_tactile_pose_key] if self.tactile_pose_source == "explicit_pose" else [None] * len(visual)
         right_pose = sample[self.right_tactile_pose_key] if self.tactile_pose_source == "explicit_pose" else [None] * len(visual)
+        left_attach_to_init = (
+            sample[self.left_tactile_attach_to_init_key]
+            if self.tactile_pose_source == "explicit_pose" and self.uses_data_attach_to_init
+            else [None] * len(visual)
+        )
+        right_attach_to_init = (
+            sample[self.right_tactile_attach_to_init_key]
+            if self.tactile_pose_source == "explicit_pose" and self.uses_data_attach_to_init
+            else [None] * len(visual)
+        )
         return np.stack(
             [
                 self._build_aligned_mixed_frame(
@@ -438,6 +488,8 @@ class UniVTACPointCloudDataset(BaseDataset):
                     gripper_state[i],
                     left_pose[i],
                     right_pose[i],
+                    left_attach_to_init[i],
+                    right_attach_to_init[i],
                 )
                 for i in range(len(visual))
             ],
@@ -457,6 +509,9 @@ class UniVTACPointCloudDataset(BaseDataset):
         else:
             sample[self.left_tactile_pose_key] = self.replay_buffer[self.left_tactile_pose_key]
             sample[self.right_tactile_pose_key] = self.replay_buffer[self.right_tactile_pose_key]
+            if self.uses_data_attach_to_init:
+                sample[self.left_tactile_attach_to_init_key] = self.replay_buffer[self.left_tactile_attach_to_init_key]
+                sample[self.right_tactile_attach_to_init_key] = self.replay_buffer[self.right_tactile_attach_to_init_key]
         return self._build_aligned_mixed_sequence(sample)
 
     def get_validation_dataset(self):
